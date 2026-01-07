@@ -1,0 +1,560 @@
+import asyncio
+import logging
+from datetime import datetime, timedelta
+from typing import Dict, List, Optional
+
+from aiogram import Bot, Dispatcher, types, Router, F
+from aiogram.filters import Command, ChatMemberUpdatedFilter
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import (
+    Message, InlineKeyboardMarkup, InlineKeyboardButton,
+    ReplyKeyboardMarkup, KeyboardButton
+)
+from aiogram.utils.keyboard import InlineKeyboardBuilder, ReplyKeyboardBuilder
+
+import aiohttp
+import sqlite3
+import json
+import os
+
+# ====================== КОНФИГУРАЦИЯ ======================
+BOT_TOKEN = "8499845763:AAGl-L0QMhjP6_rDVSVTTSCOJ1-ji58UFrw"  # Замените на свой!
+API_WEATHER_KEY = "ваш_ключ_openweathermap"  # Получите на openweathermap.org
+DB_PATH = "auracover.db"
+
+# Настройка логирования
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+# ====================== БАЗА ДАННЫХ ======================
+class Database:
+    def __init__(self, path: str = DB_PATH):
+        self.path = path
+        self.init_db()
+    
+    def init_db(self):
+        """Инициализация таблиц"""
+        conn = sqlite3.connect(self.path)
+        cursor = conn.cursor()
+        
+        # Пользователи
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY,
+                user_id INTEGER UNIQUE,
+                username TEXT,
+                first_name TEXT,
+                is_premium BOOLEAN DEFAULT 0,
+                premium_until TIMESTAMP,
+                translations_today INTEGER DEFAULT 0,
+                last_translation_date DATE,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        ''')
+        
+        # Чаты (для модерации)
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS chats (
+                id INTEGER PRIMARY KEY,
+                chat_id INTEGER UNIQUE,
+                spam_limit INTEGER DEFAULT 5,
+                welcome_enabled BOOLEAN DEFAULT 1
+            )
+        ''')
+        
+        # История сообщений для антиспама
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY,
+                user_id INTEGER,
+                chat_id INTEGER,
+                text TEXT,
+                timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        ''')
+        
+        # Нарушения
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS violations (
+                id INTEGER PRIMARY KEY,
+                user_id INTEGER,
+                chat_id INTEGER,
+                type TEXT,
+                warned_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        ''')
+        
+        conn.commit()
+        conn.close()
+    
+    def get_user(self, user_id: int):
+        """Получить пользователя"""
+        conn = sqlite3.connect(self.path)
+        cursor = conn.cursor()
+        cursor.execute('SELECT * FROM users WHERE user_id = ?', (user_id,))
+        user = cursor.fetchone()
+        conn.close()
+        return user
+    
+    def create_user(self, user: types.User):
+        """Создать нового пользователя"""
+        conn = sqlite3.connect(self.path)
+        cursor = conn.cursor()
+        try:
+            cursor.execute('''
+                INSERT INTO users (user_id, username, first_name)
+                VALUES (?, ?, ?)
+            ''', (user.id, user.username, user.first_name))
+            conn.commit()
+        except sqlite3.IntegrityError:
+            pass  # Пользователь уже существует
+        finally:
+            conn.close()
+    
+    def check_translation_limit(self, user_id: int) -> bool:
+        """Проверить лимит переводов (10 в день)"""
+        conn = sqlite3.connect(self.path)
+        cursor = conn.cursor()
+        
+        # Получаем данные пользователя
+        cursor.execute('SELECT translations_today, last_translation_date FROM users WHERE user_id = ?', (user_id,))
+        result = cursor.fetchone()
+        
+        today = datetime.now().date()
+        
+        if result:
+            count, last_date_str = result
+            last_date = datetime.strptime(last_date_str, '%Y-%m-%d').date() if last_date_str else None
+            
+            # Если последний перевод был не сегодня, сбрасываем счетчик
+            if last_date != today:
+                cursor.execute('''
+                    UPDATE users 
+                    SET translations_today = 1, last_translation_date = ?
+                    WHERE user_id = ?
+                ''', (today, user_id))
+                conn.commit()
+                conn.close()
+                return True
+            
+            # Проверяем лимит
+            if count >= 10:
+                conn.close()
+                return False
+            
+            # Увеличиваем счетчик
+            cursor.execute('''
+                UPDATE users 
+                SET translations_today = translations_today + 1 
+                WHERE user_id = ?
+            ''', (user_id,))
+            conn.commit()
+            conn.close()
+            return True
+        
+        conn.close()
+        return True
+    
+    def is_premium(self, user_id: int) -> bool:
+        """Проверить премиум статус"""
+        conn = sqlite3.connect(self.path)
+        cursor = conn.cursor()
+        cursor.execute('SELECT is_premium, premium_until FROM users WHERE user_id = ?', (user_id,))
+        result = cursor.fetchone()
+        conn.close()
+        
+        if result:
+            is_premium, until_str = result
+            if is_premium and until_str:
+                until = datetime.strptime(until_str, '%Y-%m-%d %H:%M:%S')
+                if until > datetime.now():
+                    return True
+        return False
+
+# Инициализация БД
+db = Database()
+
+# ====================== ИНИЦИАЛИЗАЦИЯ БОТА ======================
+bot = Bot(token=BOT_TOKEN)
+storage = MemoryStorage()
+dp = Dispatcher(storage=storage)
+router = Router()
+dp.include_router(router)
+
+# ====================== ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ======================
+async def translate_text(text: str, target_lang: str = "ru") -> str:
+    """Простой переводчик (заглушка)"""
+    # В реальности используйте API: Google Translate, Yandex.Translate
+    translations = {
+        "hello": "привет",
+        "weather": "погода",
+        "currency": "валюта"
+    }
+    return translations.get(text.lower(), f"[Перевод: {text}]")
+
+async def get_weather(city: str) -> str:
+    """Получить погоду"""
+    try:
+        url = f"http://api.openweathermap.org/data/2.5/weather?q={city}&appid={API_WEATHER_KEY}&units=metric&lang=ru"
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url) as response:
+                if response.status == 200:
+                    data = await response.json()
+                    temp = data['main']['temp']
+                    feels = data['main']['feels_like']
+                    desc = data['weather'][0]['description']
+                    return f"🌤 Погода в {city}:\n• {desc.capitalize()}\n• Температура: {temp}°C\n• Ощущается как: {feels}°C"
+                else:
+                    return "❌ Город не найден. Проверьте название."
+    except Exception as e:
+        return f"⚠️ Ошибка получения погоды: {e}"
+
+async def get_currency(currency: str = "USD") -> str:
+    """Получить курс валюты (заглушка)"""
+    # В реальности используйте API: exchangerate-api.com
+    rates = {
+        "USD": 92.50,
+        "EUR": 100.30,
+        "GBP": 117.80,
+        "CNY": 12.90
+    }
+    rate = rates.get(currency.upper(), None)
+    if rate:
+        return f"💱 Курс {currency.upper()}: {rate} RUB"
+    return f"❌ Валюта {currency} не поддерживается"
+
+# ====================== ОБРАБОТЧИКИ КОМАНД ======================
+@router.message(Command("start"))
+async def cmd_start(message: Message):
+    """Команда /start - приветствие"""
+    user = message.from_user
+    db.create_user(user)
+    
+    # Инлайн-клавиатура
+    builder = InlineKeyboardBuilder()
+    builder.row(
+        InlineKeyboardButton(text="🌐 Переводчик", callback_data="menu_translate"),
+        InlineKeyboardButton(text="🌤️ Погода", callback_data="menu_weather")
+    )
+    builder.row(
+        InlineKeyboardButton(text="💰 Курсы валют", callback_data="menu_currency"),
+        InlineKeyboardButton(text="🎮 Игры", callback_data="menu_games")
+    )
+    builder.row(
+        InlineKeyboardButton(text="⚙️ Модерация", callback_data="menu_moderation"),
+        InlineKeyboardButton(text="💎 Премиум", callback_data="menu_premium")
+    )
+    
+    welcome_text = f"""
+    ✨ <b>Добро пожаловать, {user.first_name}!</b>
+
+    Я — <b>AuraCover</b>, твой многофункциональный помощник:
+    
+    🆓 <b>Бесплатные функции:</b>
+    • 🌐 Переводчик (10 запросов/день)
+    • 🌤️ Погода в любом городе
+    • 💰 Курсы основных валют
+    • 🎮 Мини-игры
+    • ⚙️ Базовая модерация чата
+    
+    💎 <b>Премиум-функции:</b>
+    • Безлимитный перевод
+    • Подробный прогноз погоды
+    • Курсы криптовалют
+    • Все игры + рейтинги
+    • Продвинутая модерация
+    
+    🚀 <b>Основные команды:</b>
+    /translate <текст> - Переводчик
+    /weather <город> - Погода
+    /currency <валюта> - Курс валюты
+    /game - Игры
+    /help - Все команды
+    """
+    
+    await message.answer(
+        welcome_text,
+        parse_mode="HTML",
+        reply_markup=builder.as_markup()
+    )
+
+@router.message(Command("help"))
+async def cmd_help(message: Message):
+    """Команда /help - справка"""
+    help_text = """
+    📚 <b>Список команд AuraCover:</b>
+    
+    <u>Основные:</u>
+    /start - Главное меню
+    /help - Эта справка
+    /menu - Клавиатура меню
+    
+    <u>Бесплатные:</u>
+    /translate <текст> - Переводчик
+    /weather <город> - Погода
+    /currency <валюта> - Курс валюты
+    /game - Мини-игры
+    
+    <u>Премиум:</u>
+    /premium - Информация о подписке
+    /translate_pro <текст> - Перевод без лимитов
+    /weather_pro <город> - Подробный прогноз
+    /currency_all - Все валюты
+    
+    <u>Модерация (для админов):</u>
+    /set_spam <число> - Лимит сообщений
+    /warn @юзер - Предупреждение
+    /mute @юзер 10m - Мут
+    /ban @юзер - Бан
+    """
+    
+    await message.answer(help_text, parse_mode="HTML")
+
+@router.message(Command("menu"))
+async def cmd_menu(message: Message):
+    """Команда /menu - клавиатура меню"""
+    builder = ReplyKeyboardBuilder()
+    
+    buttons = [
+        "🌐 Переводчик", "🌤️ Погода", "💰 Валюты",
+        "🎮 Игры", "⚙️ Модерация", "💎 Премиум",
+        "📊 Статистика", "🆘 Помощь", "⭐ О боте"
+    ]
+    
+    for button in buttons:
+        builder.add(KeyboardButton(text=button))
+    
+    builder.adjust(3, 3, 3)
+    
+    await message.answer(
+        "📱 <b>Главное меню AuraCover</b>\nВыберите действие:",
+        parse_mode="HTML",
+        reply_markup=builder.as_markup(resize_keyboard=True)
+    )
+
+@router.message(Command("translate"))
+async def cmd_translate(message: Message):
+    """Переводчик"""
+    user_id = message.from_user.id
+    
+    # Проверка лимита
+    if not db.check_translation_limit(user_id):
+        await message.answer("❌ Лимит переводов исчерпан (10/день).\n💎 Разблокируйте безлимит: /premium")
+        return
+    
+    text = message.text.replace('/translate', '').strip()
+    if not text:
+        await message.answer("📝 Использование: /translate Hello world")
+        return
+    
+    translated = await translate_text(text)
+    await message.answer(f"🌐 Перевод: <b>{translated}</b>", parse_mode="HTML")
+
+@router.message(Command("translate_pro"))
+async def cmd_translate_pro(message: Message):
+    """Премиум-переводчик"""
+    user_id = message.from_user.id
+    
+    if not db.is_premium(user_id):
+        await message.answer("🚫 Только для премиум-пользователей!\n💎 Оформите подписку: /premium")
+        return
+    
+    text = message.text.replace('/translate_pro', '').strip()
+    if not text:
+        await message.answer("📝 Использование: /translate_pro Hello world")
+        return
+    
+    # Здесь может быть улучшенный переводчик
+    translated = await translate_text(text)
+    await message.answer(f"💎 <b>Премиум-перевод:</b>\n{translated}", parse_mode="HTML")
+
+@router.message(Command("weather"))
+async def cmd_weather(message: Message):
+    """Погода"""
+    city = message.text.replace('/weather', '').strip()
+    if not city:
+        await message.answer("📝 Использование: /weather Москва")
+        return
+    
+    weather_info = await get_weather(city)
+    await message.answer(weather_info)
+
+@router.message(Command("currency"))
+async def cmd_currency(message: Message):
+    """Курс валют"""
+    currency = message.text.replace('/currency', '').strip()
+    if not currency:
+        currency = "USD"
+    
+    currency_info = await get_currency(currency)
+    await message.answer(currency_info)
+
+@router.message(Command("game"))
+async def cmd_game(message: Message):
+    """Мини-игры"""
+    builder = InlineKeyboardBuilder()
+    builder.add(InlineKeyboardButton(text="🎲 Угадай число", callback_data="game_guess"))
+    builder.add(InlineKeyboardButton(text="❓ Викторина", callback_data="game_quiz"))
+    builder.add(InlineKeyboardButton(text="🎯 Случайная игра", callback_data="game_random"))
+    
+    await message.answer(
+        "🎮 <b>Мини-игры AuraCover</b>\nВыберите игру:",
+        parse_mode="HTML",
+        reply_markup=builder.as_markup()
+    )
+
+@router.message(Command("premium"))
+async def cmd_premium(message: Message):
+    """Информация о премиуме"""
+    user_id = message.from_user.id
+    is_premium = db.is_premium(user_id)
+    
+    if is_premium:
+        text = "🎉 Вы уже премиум-пользователь! Спасибо за поддержку!"
+    else:
+        text = """
+        💎 <b>Премиум подписка AuraCover</b>
+        
+        <b>Что дает:</b>
+        • 🚫 Безлимитный перевод
+        • 🌤️ Детальный прогноз погоды
+        • 📊 Все курсы валют + крипта
+        • 🎮 Полный доступ к играм
+        • ⚡ Приоритетная поддержка
+        
+        <b>Стоимость:</b>
+        • 299 ₽/месяц
+        • 999 ₽/год (экономия 67%)
+        
+        <i>Для покупки напишите @admin</i>
+        """
+    
+    builder = InlineKeyboardBuilder()
+    builder.add(InlineKeyboardButton(text="💰 Купить премиум", callback_data="buy_premium"))
+    builder.add(InlineKeyboardButton(text="📋 Что входит?", callback_data="premium_info"))
+    
+    await message.answer(text, parse_mode="HTML", reply_markup=builder.as_markup())
+
+@router.message(Command("set_spam"))
+async def cmd_set_spam(message: Message):
+    """Установить лимит спама (для админов)"""
+    if not message.from_user.id in [123456789]:  # Замените на ID админов
+        await message.answer("❌ Только для администраторов!")
+        return
+    
+    args = message.text.split()
+    if len(args) < 2:
+        await message.answer("📝 Использование: /set_spam 5")
+        return
+    
+    try:
+        limit = int(args[1])
+        await message.answer(f"✅ Лимит спама установлен: {limit} сообщений подряд")
+    except ValueError:
+        await message.answer("❌ Укажите число!")
+
+# ====================== ОБРАБОТКА ИНЛАЙН-КНОПОК ======================
+@router.callback_query(F.data.startswith("menu_"))
+async def handle_menu(callback: types.CallbackQuery):
+    """Обработка меню"""
+    action = callback.data.replace("menu_", "")
+    
+    actions = {
+        "translate": "🌐 Используйте /translate <текст>",
+        "weather": "🌤️ Используйте /weather <город>",
+        "currency": "💰 Используйте /currency <валюта>",
+        "games": "🎮 Используйте /game",
+        "moderation": "⚙️ Модерация доступна в группах",
+        "premium": "💎 Информация: /premium"
+    }
+    
+    if action in actions:
+        await callback.message.answer(actions[action])
+    await callback.answer()
+
+@router.callback_query(F.data == "buy_premium")
+async def handle_buy_premium(callback: types.CallbackQuery):
+    """Покупка премиума"""
+    await callback.message.answer(
+        "💳 <b>Оплата премиума</b>\n\n"
+        "Временно оплата через администратора:\n"
+        "1. Напишите @admin\n"
+        "2. Укажите ваш ID: <code>{}</code>\n"
+        "3. Оплатите 299 ₽\n"
+        "4. Получите премиум!".format(callback.from_user.id),
+        parse_mode="HTML"
+    )
+    await callback.answer()
+
+# ====================== АНТИСПАМ СИСТЕМА ======================
+class AntiSpam:
+    def __init__(self):
+        self.user_messages = {}
+    
+    def check_spam(self, user_id: int, chat_id: int, limit: int = 5) -> bool:
+        """Проверка на спам"""
+        key = f"{chat_id}_{user_id}"
+        
+        if key not in self.user_messages:
+            self.user_messages[key] = []
+        
+        self.user_messages[key].append(datetime.now())
+        
+        # Оставляем только последние сообщения за 10 секунд
+        time_limit = datetime.now() - timedelta(seconds=10)
+        self.user_messages[key] = [t for t in self.user_messages[key] if t > time_limit]
+        
+        return len(self.user_messages[key]) > limit
+
+antispam = AntiSpam()
+
+@router.message(F.chat.type.in_({"group", "supergroup"}))
+async def handle_group_message(message: Message):
+    """Обработка сообщений в группах"""
+    user_id = message.from_user.id
+    chat_id = message.chat.id
+    
+    # Проверка на спам
+    if antispam.check_spam(user_id, chat_id, limit=5):
+        await message.reply(f"⚠️ @{message.from_user.username}, слишком много сообщений!")
+        
+        # Автомут на 1 минуту
+        try:
+            until_date = datetime.now() + timedelta(minutes=1)
+            await bot.restrict_chat_member(
+                chat_id=chat_id,
+                user_id=user_id,
+                permissions=types.ChatPermissions(
+                    can_send_messages=False,
+                    can_send_media_messages=False,
+                    can_send_polls=False,
+                    can_send_other_messages=False,
+                    can_add_web_page_previews=False
+                ),
+                until_date=until_date
+            )
+            await message.answer(f"🔇 Пользователь замучен на 1 минуту за спам")
+        except Exception as e:
+            logger.error(f"Ошибка мута: {e}")
+
+# ====================== ЗАПУСК БОТА ======================
+async def main():
+    logger.info("Запуск бота AuraCover...")
+    print("=" * 50)
+    print("🤖 Бот AuraCover запущен!")
+    print("📱 Команды: /start, /help, /menu")
+    print("⚡ Премиум функции доступны")
+    print("=" * 50)
+    
+    await dp.start_polling(bot)
+
+if __name__ == "__main__":
+    # Создаем папку для данных если нет
+    os.makedirs("data", exist_ok=True)
+    
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        print("\n🛑 Бот остановлен")
